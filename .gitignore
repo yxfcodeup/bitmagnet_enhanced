@@ -36,6 +36,7 @@ yarn-error.log
 /webui/.angular/cache
 .sass-cache/
 testem.log
+.gocache/
 
 # System files
 .DS_Store
