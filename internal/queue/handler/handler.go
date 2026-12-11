@@ -86,7 +86,9 @@ func Exec(ctx context.Context, handler Handler, job model.QueueJob) (err error) 
 	defer cancel()
 
 	errCh := make(chan error, 1)
-	done := make(chan bool)
+	// buffered so the goroutine can always complete (and exit) after a timeout,
+	// when the select below has already stopped receiving
+	done := make(chan bool, 1)
 
 	go func(ctx context.Context) {
 		defer func() {
@@ -112,7 +114,7 @@ func Exec(ctx context.Context, handler Handler, job model.QueueJob) (err error) 
 		}()
 
 		errCh <- handler.Handle(ctx, job)
-	}(ctx)
+	}(timeoutCtx)
 
 	select {
 	case <-done:
