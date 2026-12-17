@@ -194,8 +194,12 @@ func (h *serverHandler) handleJob(
 	ctx context.Context,
 	conds ...gen.Condition,
 ) (jobID string, processed bool, err error) {
+	// Stage 1 — claim: lock the job row inside a short transaction and mark it with a
+	// future run_after (a lease) so no other worker re-claims it while this one runs.
+	// The row lock and DB transaction are released as soon as this commits.
+	var job *model.QueueJob
 	err = h.query.Transaction(func(tx *dao.Query) error {
-		job, findErr := tx.QueueJob.WithContext(ctx).Where(
+		found, findErr := tx.QueueJob.WithContext(ctx).Where(
 			append(
 				conds,
 				h.query.QueueJob.Queue.Eq(h.Queue),
@@ -221,22 +225,45 @@ func (h *serverHandler) handleJob(
 			return findErr
 		}
 
+		job = found
 		jobID = job.ID
 
-		var jobErr error
-		if job.Deadline.Valid && job.Deadline.Time.Before(time.Now()) {
-			jobErr = ErrJobExceededDeadline
+		// Set the lease so concurrent claim attempts skip this job until it expires.
+		leaseUntil := time.Now().Add(h.jobLeaseDuration())
+		_, leaseErr := tx.QueueJob.WithContext(ctx).
+			Where(h.query.QueueJob.ID.Eq(job.ID)).
+			Update(h.query.QueueJob.RunAfter, leaseUntil)
 
-			h.logger.Debugw("job deadline is in the past, skipping", "job_id", job.ID)
-		} else {
-			// check if the job is being retried and increment retry count accordingly
-			if job.Status != model.QueueJobStatusPending {
-				job.Retries++
-			}
-			// execute the queue handler of this job
-			jobErr = handler.Exec(ctx, h.Handler, *job)
+		return leaseErr
+	})
+	if err != nil {
+		h.logger.Error("error claiming job", "error", err)
+		return
+	}
+	if job == nil {
+		// no job was available to claim
+		return "", false, nil
+	}
+
+	// Stage 2 — execute: run the handler outside of any transaction / row lock, so
+	// long-running external calls (content search, TMDB, ...) no longer pin a DB
+	// connection and hold the row lock for their entire duration.
+	var jobErr error
+	if job.Deadline.Valid && job.Deadline.Time.Before(time.Now()) {
+		jobErr = ErrJobExceededDeadline
+
+		h.logger.Debugw("job deadline is in the past, skipping", "job_id", job.ID)
+	} else {
+		// check if the job is being retried and increment retry count accordingly
+		if job.Status != model.QueueJobStatusPending {
+			job.Retries++
 		}
+		// execute the queue handler of this job
+		jobErr = handler.Exec(ctx, h.Handler, *job)
+	}
 
+	// Stage 3 — finalize: persist the outcome in another short transaction.
+	err = h.query.Transaction(func(tx *dao.Query) error {
 		job.RanAt = sql.NullTime{Time: time.Now(), Valid: true}
 
 		if jobErr != nil {
@@ -266,6 +293,14 @@ func (h *serverHandler) handleJob(
 	}
 
 	return
+}
+
+// jobLeaseDuration is how far into the future a claimed job's run_after is pushed,
+// reserving it for the executing worker. It must exceed the handler's JobTimeout
+// (plus a margin) so a running job is not re-claimed mid-flight, while staying
+// short enough that a crashed worker's job is retried promptly once the lease lapses.
+func (h *serverHandler) jobLeaseDuration() time.Duration {
+	return h.Handler.JobTimeout + time.Minute
 }
 
 var ErrJobExceededDeadline = errors.New("the job did not complete before its deadline")
