@@ -61,6 +61,7 @@ func (i importer) New(ctx context.Context, info Info) ActiveImport {
 		itemChan:        make(chan Item),
 		importedSources: make(map[string]struct{}),
 	}
+	ai.persist = ai.persistItems
 	ai.run(ctx)
 
 	return ai
@@ -113,6 +114,7 @@ type activeImport struct {
 	itemBuffer      []Item
 	importedSources map[string]struct{}
 	errors          ImportErrors
+	persist         func(items ...Item) error
 }
 
 func (i *activeImport) run(ctx context.Context) {
@@ -162,7 +164,7 @@ func (i *activeImport) flushLocked() {
 		return
 	}
 
-	err := i.persistItems(i.itemBuffer...)
+	err := i.persist(i.itemBuffer...)
 	if err != nil {
 		i.errors = append(i.errors, ImportItemsError{
 			Items: i.itemBuffer,
@@ -296,16 +298,23 @@ func createTorrentModel(info Info, item Item) model.Torrent {
 
 func (i *activeImport) Import(items ...Item) error {
 	i.mutex.Lock()
-	defer i.mutex.Unlock()
-
 	if i.stopped {
+		i.mutex.Unlock()
 		return ErrImportClosed
 	}
-
-	i.wg.Add(len(items))
+	i.mutex.Unlock()
 
 	for _, item := range items {
-		i.itemChan <- item
+		i.wg.Add(1)
+		select {
+		case i.itemChan <- item:
+			// handed to the run loop, which will wg.Done() via buffer()
+		case <-i.ctx.Done():
+			// cancelled before this item reached the buffer: undo the Add so
+			// Drain() can't wait on an item that will never be buffered.
+			i.wg.Done()
+			return ErrImportClosed
+		}
 	}
 
 	return nil
@@ -344,7 +353,6 @@ func (i *activeImport) Close() error {
 	if !i.stopped {
 		i.stopped = true
 		i.stop()
-		close(i.itemChan)
 	}
 
 	return i.errors.OrNil()
