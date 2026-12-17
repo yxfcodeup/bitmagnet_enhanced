@@ -22,9 +22,9 @@
 - 后果：单条分类 job 的 DB 连接被事务锁定整个外呼时长；默认 `JobTimeout=10min`（`internal/classifier/processor/config.go:21`）意味着连接池（默认 MaxConns 很小，见 §7）可以被分类并发（默认 4）+ 爬虫批量写拖垮；锁行期间锁持续持有。
 - 修复：拆两阶段事务——claim（短事务，标记 running + 取 payload）→ 无事务执行 handler → 短事务写结果（乐观校验 version）。
 
-### 4. ④ Importer 同 key 并发请求死锁
-- 位置：`internal/importer/processor.go:47-58`。同 key 的第二个请求 `resultCh <- struct{}{}`（无人接收，阻塞在锁内），第一个请求结束后 `close(resultCh)`（:72）——向已关闭 channel 发送直接 **panic**，且整条路径持 `sync.Mutex` 跨越整个网络下载 + 解析。
-- 修复：锁内只做 in-flight 注册（带 cancel 的 context），锁外执行下载；退出用 `sync.Once` 保护。
+### 4. ④【已撤销·勘误】Importer「同 key 并发请求死锁」系误报——所指代码不存在
+- 初版报告称 `internal/importer/processor.go:47-58` 存在 `resultCh` 同 key 并发死锁 / 向已关闭 channel 发送 panic。**经核实为误报**：该文件从未存在于本仓库（`git log --all -- internal/importer/processor.go` 无任何记录），全仓亦无 `resultCh` / in-flight 合并模式；当前 importer 是 `internal/importer/importer.go`（缓冲 + 批量持久化架构），不存在「下载 + 同 key 合并」这类逻辑。本条整体撤销。
+- 对现有 `importer.go` 的并发复审结论（真实问题，另行处置）：`Import()` 持 `i.mutex` 向**无缓冲** `itemChan` 发送，而运行循环在 `iCtx.Done()` 时调用的 `Close()` 同样需要该锁——客户端中途断连时二者互等，可致请求 goroutine 挂起 + 锁泄漏（`importer.go` Import/run/Close）。此为竞态死锁，非报告所述 panic。
 
 ---
 
