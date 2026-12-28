@@ -142,13 +142,36 @@ func (s *server) deleteExpiredQueueJobs(ctx context.Context) (int64, error) {
 	// Keep the status values as literals: the GC index is partial, and a
 	// parameterized IN list cannot be matched against its predicate in a generic
 	// prepared plan.
-	result := s.query.QueueJob.WithContext(ctx).UnderlyingDB().
+	now := time.Now()
+
+	// New rows: hits queue_jobs_archival_idx via the partial predicate.
+	first := s.query.QueueJob.WithContext(ctx).UnderlyingDB().
 		Where("queue_jobs.status IN ('processed', 'failed')").
 		Where(
 			"queue_jobs.archive_after < ?::timestamptz",
-			time.Now(),
+			now,
 		).Delete(&model.QueueJob{})
-	return result.RowsAffected, result.Error
+	if first.Error != nil {
+		return 0, first.Error
+	}
+
+	// Legacy rows: archive_after IS NULL because an old binary finalized the
+	// job (or the job predates the column). Collect them via ran_at +
+	// archival_duration; no index serves this shape, it only touches terminal
+	// rows with a NULL deadline.
+	second := s.query.QueueJob.WithContext(ctx).UnderlyingDB().
+		Where("queue_jobs.status IN ('processed', 'failed')").
+		Where("queue_jobs.archive_after IS NULL").
+		Where("queue_jobs.ran_at IS NOT NULL").
+		Where(
+			"queue_jobs.ran_at + archival_duration < ?::timestamptz",
+			now,
+		).Delete(&model.QueueJob{})
+	if second.Error != nil {
+		return first.RowsAffected, second.Error
+	}
+
+	return first.RowsAffected + second.RowsAffected, nil
 }
 
 type serverHandler struct {

@@ -253,15 +253,31 @@ func TestQueueGarbageCollectionUsesFinalizedArchiveDeadline(t *testing.T) {
 			id, id, queueName, status, ranAt, ranAt, archiveAfter)
 		require.NoError(t, err)
 	}
+	// insertLegacy mimics rows written by an old binary (or before the
+	// archive_after backfill): terminal status, ran_at set, archive_after NULL.
+	insertLegacy := func(id, status string, ranAt *time.Time) {
+		_, err := env.pool.Exec(ctx,
+			`INSERT INTO queue_jobs
+			   (id, fingerprint, queue, status, payload, retries, max_retries,
+			    run_after, ran_at, archival_duration, archive_after, created_at, priority)
+			 VALUES ($1, $2, $3, $4::queue_job_status, '{}'::jsonb, 0, 0,
+			         now(), $5, interval '7 days', NULL, now(), 0)`,
+			id, id, queueName, status, ranAt)
+		require.NoError(t, err)
+	}
 	insert("expired-processed", "processed", now.Add(-8*24*time.Hour), now.Add(-time.Hour))
 	insert("expired-failed", "failed", now.Add(-8*24*time.Hour), now.Add(-2*time.Hour))
 	insert("fresh-processed", "processed", now.Add(-time.Hour), now.Add(7*24*time.Hour))
 	insert("stale-pending", "pending", now.Add(-8*24*time.Hour), now.Add(-time.Hour))
+	legacyExpired := now.Add(-8 * 24 * time.Hour)
+	insertLegacy("legacy-expired", "processed", &legacyExpired)
+	insertLegacy("legacy-fresh", "processed", nil)
+	insertLegacy("corrupt-pending", "pending", nil)
 
 	s := server{query: env.query, logger: zap.NewNop().Sugar()}
 	deleted, err := s.deleteExpiredQueueJobs(ctx)
 	require.NoError(t, err)
-	require.Equal(t, int64(2), deleted)
+	require.Equal(t, int64(3), deleted, "expired rows with and without archive_after are both collected")
 
 	rows, err := env.pool.Query(ctx, "SELECT id FROM queue_jobs ORDER BY id")
 	require.NoError(t, err)
@@ -273,7 +289,7 @@ func TestQueueGarbageCollectionUsesFinalizedArchiveDeadline(t *testing.T) {
 	}
 	require.NoError(t, rows.Err())
 	rows.Close()
-	require.Equal(t, []string{"fresh-processed", "stale-pending"}, remaining)
+	require.Equal(t, []string{"corrupt-pending", "fresh-processed", "legacy-fresh", "stale-pending"}, remaining)
 }
 
 func TestQueueClaimAndGCQueriesHaveMatchingIndexes(t *testing.T) {
