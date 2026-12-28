@@ -112,6 +112,7 @@ type activeImport struct {
 	info            Info
 	itemChan        chan Item
 	itemBuffer      []Item
+	flushTimer      *time.Timer
 	importedSources map[string]struct{}
 	errors          ImportErrors
 	persist         func(items ...Item) error
@@ -134,9 +135,7 @@ func (i *activeImport) run(ctx context.Context) {
 				if !ok {
 					return
 				}
-				go i.buffer(item)
-			case <-time.After(i.maxWaitTime):
-				go i.flush()
+				i.buffer(item)
 			}
 		}
 	})()
@@ -147,6 +146,12 @@ func (i *activeImport) buffer(item Item) {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
 
+	if len(i.itemBuffer) == 0 {
+		// Batch start: arm the maxWait deadline. It is measured from the first
+		// pending item and only re-armed when a new batch begins, so a steady
+		// stream cannot postpone the flush indefinitely.
+		i.flushTimer = time.AfterFunc(i.maxWaitTime, i.flush)
+	}
 	i.itemBuffer = append(i.itemBuffer, item)
 	if len(i.itemBuffer) >= int(i.bufferSize) {
 		i.flushLocked()
@@ -170,6 +175,11 @@ func (i *activeImport) flushLocked() {
 			Items: i.itemBuffer,
 			Err:   err,
 		})
+	}
+
+	if i.flushTimer != nil {
+		i.flushTimer.Stop()
+		i.flushTimer = nil
 	}
 
 	i.itemBuffer = make([]Item, 0, i.bufferSize)

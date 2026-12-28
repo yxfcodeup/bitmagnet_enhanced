@@ -2,8 +2,11 @@ package httpserver
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"time"
 
@@ -59,10 +62,34 @@ func (b builder) Apply(e *gin.Engine) error {
 	return nil
 }
 
-func (b builder) handle(ctx *gin.Context, i importer.Importer) {
-	s := bufio.NewScanner(ctx.Request.Body)
-	s.Split(bufio.ScanRunes)
+// scanItems reads JSONL from r line by line and hands each decoded item to
+// handle. It accepts "\n" and "\r\n" endings and a final line without a
+// trailing newline, skips blank lines, and stops at the first invalid line so
+// no later data is persisted. bufio.Reader.ReadBytes is unbounded, so a single
+// line may exceed any fixed scanner buffer.
+func scanItems(r io.Reader, handle func(importer.Item) error) error {
+	br := bufio.NewReader(r)
+	for {
+		line, err := br.ReadBytes('\n')
+		if trimmed := bytes.TrimRight(line, "\r\n"); len(trimmed) > 0 {
+			var item importer.Item
+			if err := json.Unmarshal(trimmed, &item); err != nil {
+				return err
+			}
+			if err := handle(item); err != nil {
+				return err
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
+		}
+	}
+}
 
+func (b builder) handle(ctx *gin.Context, i importer.Importer) {
 	importID := ctx.Request.Header.Get(ImportIDHeader)
 	if importID == "" {
 		importID = strconv.FormatUint(uint64(time.Now().Unix()), 10)
@@ -72,24 +99,11 @@ func (b builder) handle(ctx *gin.Context, i importer.Importer) {
 		ID: importID,
 	})
 
-	var currentLine []rune
-
 	count := 0
 	writeCount := func() {
 		_, _ = fmt.Fprintf(ctx.Writer, "%d items imported\n", count)
 	}
-	addItem := func() error {
-		item := importer.Item{}
-		// todo: Fix this
-		//nolint:musttag
-		if err := json.Unmarshal([]byte(string(currentLine)), &item); err != nil {
-			b.logger.Errorw("error adding item", "error", err)
-			ctx.Status(400)
-			_, _ = ctx.Writer.WriteString(err.Error())
-
-			return err
-		}
-
+	scanErr := scanItems(ctx.Request.Body, func(item importer.Item) error {
 		if err := ai.Import(item); err != nil {
 			b.logger.Errorw("error importing item", "error", err)
 			ctx.Status(400)
@@ -108,26 +122,15 @@ func (b builder) handle(ctx *gin.Context, i importer.Importer) {
 		}
 
 		return nil
-	}
-
-	for s.Scan() {
-		for _, ch := range s.Text() {
-			if ch == '\n' && len(currentLine) > 0 {
-				if err := addItem(); err != nil {
-					return
-				}
-
-				currentLine = nil
-			} else {
-				currentLine = append(currentLine, ch)
-			}
+	})
+	if scanErr != nil {
+		b.logger.Errorw("error adding item", "error", scanErr)
+		if ctx.Writer.Status() != 400 {
+			ctx.Status(400)
+			_, _ = ctx.Writer.WriteString(scanErr.Error())
 		}
-	}
 
-	if len(currentLine) > 0 {
-		if err := addItem(); err != nil {
-			return
-		}
+		return
 	}
 
 	ai.Drain()
