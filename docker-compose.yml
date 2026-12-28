@@ -11,6 +11,9 @@ services:
       - ./data/bitmagnet:/root/.local/share/bitmagnet
     restart: unless-stopped
     environment:
+      # The API/WebUI listens on loopback by default; the gluetun port mapping
+      # below requires the container to listen on all interfaces.
+      - HTTP_SERVER_LOCAL_ADDRESS=":3333"
       # Enable logging to rotating files for ingest to Loki:
       - LOG_FILE_ROTATOR_ENABLED=true
       - POSTGRES_HOST=postgres

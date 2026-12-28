@@ -61,15 +61,17 @@ type CorsConfig struct {
 
 func NewDefaultConfig() Config {
 	return Config{
-		LocalAddress: ":3333",
+		// Loopback-only by default: a public deployment must set
+		// http_server.local_address explicitly (or terminate TLS at a reverse
+		// proxy). pprof and import are opt-in via http_server.options.
+		LocalAddress: "127.0.0.1:3333",
 		GinMode:      "release",
-		// todo review
 		Cors: CorsConfig{
-			AllowedOrigins: []string{"*"},
-			AllowedHeaders: []string{"*"},
-			Debug:          true,
+			AllowedOrigins: []string{},
+			AllowedHeaders: []string{},
+			Debug:          false,
 		},
-		Options: []string{"*"},
+		Options: []string{"cors", "graphql", "health", "prometheus", "torznab", "webui"},
 
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       5 * time.Minute,

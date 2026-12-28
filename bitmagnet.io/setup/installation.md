@@ -25,6 +25,9 @@ services:
       - "3334:3334/udp"
     restart: unless-stopped
     environment:
+      # The API/WebUI listens on loopback by default; expose it on all
+      # interfaces so the port mapping above is reachable from the host.
+      - HTTP_SERVER_LOCAL_ADDRESS=":3333"
       - POSTGRES_HOST=postgres
       - POSTGRES_PASSWORD=postgres
     #      - TMDB_API_KEY=your_api_key
