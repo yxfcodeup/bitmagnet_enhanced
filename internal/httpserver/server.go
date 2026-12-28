@@ -21,6 +21,9 @@ type Params struct {
 	Config  Config
 	Options []Option `group:"http_server_options"`
 	Logger  *zap.Logger
+	// Shutdowner lets a serve failure request a non-zero exit instead of
+	// panicking the process.
+	Shutdowner fx.Shutdowner
 }
 
 type Result struct {
@@ -48,19 +51,16 @@ func New(p Params) Result {
 							return buildErr
 						}
 					}
-					s = &http.Server{
-						Addr:    p.Config.LocalAddress,
-						Handler: g.Handler(),
-					}
+					s = newHTTPServer(p.Config, g.Handler())
 					ln, listenErr := net.Listen("tcp", s.Addr)
 					if listenErr != nil {
 						return listenErr
 					}
 					go (func() {
-						serveErr := s.Serve(ln)
-						if !errors.Is(serveErr, http.ErrServerClosed) {
-							panic(serveErr)
-						}
+						serveHTTP(s, ln, func(serveErr error) {
+							p.Logger.Error("http server error", zap.Error(serveErr))
+							_ = p.Shutdowner.Shutdown(fx.ExitCode(1))
+						})
 					})()
 					return nil
 				},
@@ -72,6 +72,28 @@ func New(p Params) Result {
 				},
 			},
 		),
+	}
+}
+
+func newHTTPServer(cfg Config, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              cfg.LocalAddress,
+		Handler:           handler,
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		ReadTimeout:       cfg.ReadTimeout,
+		WriteTimeout:      cfg.WriteTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
+		MaxHeaderBytes:    cfg.MaxHeaderBytes,
+	}
+}
+
+// serveHTTP runs srv.Serve and reports any failure other than a graceful
+// shutdown to onError. It never panics: a serve failure is a lifecycle event
+// the caller decides how to escalate.
+func serveHTTP(srv *http.Server, ln net.Listener, onError func(error)) {
+	serveErr := srv.Serve(ln)
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		onError(serveErr)
 	}
 }
 

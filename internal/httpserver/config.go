@@ -1,10 +1,21 @@
 package httpserver
 
+import "time"
+
 type Config struct {
 	LocalAddress string
 	GinMode      string
 	Cors         CorsConfig
 	Options      []string
+	// Server timeouts bound how long a client may hold a connection open.
+	// The 5-minute read/write defaults are conservative for WebSocket and
+	// long /import uploads; raise them (or terminate TLS at a reverse proxy)
+	// when legitimate workflows exceed them.
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	IdleTimeout       time.Duration
+	MaxHeaderBytes    int
 }
 
 type CorsConfig struct {
@@ -59,5 +70,11 @@ func NewDefaultConfig() Config {
 			Debug:          true,
 		},
 		Options: []string{"*"},
+
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+		WriteTimeout:      5 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    1 << 20,
 	}
 }
