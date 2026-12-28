@@ -6,13 +6,12 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
-	"github.com/bitmagnet-io/bitmagnet/internal/queue"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
@@ -124,17 +123,11 @@ func (s *server) Start(ctx context.Context) (err error) {
 
 func (s *server) runGarbageCollection(ctx context.Context) {
 	for {
-		tx := s.query.QueueJob.WithContext(ctx).Where(
-			s.query.QueueJob.Status.In(string(model.QueueJobStatusProcessed), string(model.QueueJobStatusFailed)),
-		).
-			UnderlyingDB().Where(
-			"queue_jobs.ran_at + queue_jobs.archival_duration < ?::timestamptz",
-			time.Now(),
-		).Delete(&model.QueueJob{})
-		if tx.Error != nil {
-			s.logger.Errorw("error deleting old queue jobs", "error", tx.Error)
-		} else if tx.RowsAffected > 0 {
-			s.logger.Debugw("deleted old queue jobs", "count", tx.RowsAffected)
+		deleted, err := s.deleteExpiredQueueJobs(ctx)
+		if err != nil {
+			s.logger.Errorw("error deleting old queue jobs", "error", err)
+		} else if deleted > 0 {
+			s.logger.Debugw("deleted old queue jobs", "count", deleted)
 		}
 		select {
 		case <-ctx.Done():
@@ -143,6 +136,19 @@ func (s *server) runGarbageCollection(ctx context.Context) {
 			continue
 		}
 	}
+}
+
+func (s *server) deleteExpiredQueueJobs(ctx context.Context) (int64, error) {
+	// Keep the status values as literals: the GC index is partial, and a
+	// parameterized IN list cannot be matched against its predicate in a generic
+	// prepared plan.
+	result := s.query.QueueJob.WithContext(ctx).UnderlyingDB().
+		Where("queue_jobs.status IN ('processed', 'failed')").
+		Where(
+			"queue_jobs.archive_after < ?::timestamptz",
+			time.Now(),
+		).Delete(&model.QueueJob{})
+	return result.RowsAffected, result.Error
 }
 
 type serverHandler struct {
@@ -198,25 +204,30 @@ func (h *serverHandler) handleJob(
 	// future run_after (a lease) so no other worker re-claims it while this one runs.
 	// The row lock and DB transaction are released as soon as this commits.
 	var job *model.QueueJob
+	var leaseID string
 	err = h.query.Transaction(func(tx *dao.Query) error {
-		found, findErr := tx.QueueJob.WithContext(ctx).Where(
+		found := &model.QueueJob{}
+		claimQuery := tx.QueueJob.WithContext(ctx).Where(
 			append(
 				conds,
 				h.query.QueueJob.Queue.Eq(h.Queue),
-				h.query.QueueJob.Status.In(
-					string(model.QueueJobStatusPending),
-					string(model.QueueJobStatusRetry),
-				),
 				h.query.QueueJob.RunAfter.Lte(time.Now()),
 			)...,
 		).Order(
+			// False (pending) sorts before true (retry): retried jobs are
+			// deliberately deprioritized, matching the partial claim index.
 			h.query.QueueJob.Status.Eq(string(model.QueueJobStatusRetry)),
 			h.query.QueueJob.Priority,
 			h.query.QueueJob.RunAfter,
 		).Clauses(clause.Locking{
 			Strength: "UPDATE",
 			Options:  "SKIP LOCKED",
-		}).First()
+		})
+		// Keep statuses as literals so PostgreSQL can prove the partial index
+		// predicate even when the time bound is a prepared parameter.
+		findErr := claimQuery.UnderlyingDB().
+			Where("queue_jobs.status IN ('pending', 'retry')").
+			First(found).Error
 		if findErr != nil {
 			if errors.Is(findErr, gorm.ErrRecordNotFound) {
 				return nil
@@ -228,13 +239,29 @@ func (h *serverHandler) handleJob(
 		job = found
 		jobID = job.ID
 
-		// Set the lease so concurrent claim attempts skip this job until it expires.
-		leaseUntil := time.Now().Add(h.jobLeaseDuration())
-		_, leaseErr := tx.QueueJob.WithContext(ctx).
-			Where(h.query.QueueJob.ID.Eq(job.ID)).
-			Update(h.query.QueueJob.RunAfter, leaseUntil)
+		var leaseErr error
+		leaseID, leaseErr = newLeaseID()
+		if leaseErr != nil {
+			return leaseErr
+		}
 
-		return leaseErr
+		// Set a unique ownership token and a future run_after so concurrent
+		// claim attempts skip this job until the lease expires.
+		leaseUntil := time.Now().Add(h.jobLeaseDuration())
+		result, leaseErr := tx.QueueJob.WithContext(ctx).
+			Where(tx.QueueJob.ID.Eq(job.ID)).
+			Updates(map[string]any{"run_after": leaseUntil, "lease_id": leaseID})
+		if leaseErr != nil {
+			return leaseErr
+		}
+		if result.RowsAffected != 1 {
+			return fmt.Errorf("failed to claim job %s: updated %d rows", job.ID, result.RowsAffected)
+		}
+		// Keep the in-memory job consistent with the persisted lease. This is
+		// also the fallback run_after for terminal outcomes.
+		job.RunAfter = leaseUntil
+
+		return nil
 	})
 	if err != nil {
 		h.logger.Error("error claiming job", "error", err)
@@ -262,32 +289,19 @@ func (h *serverHandler) handleJob(
 		jobErr = handler.Exec(ctx, h.Handler, *job)
 	}
 
-	// Stage 3 — finalize: persist the outcome in another short transaction.
-	err = h.query.Transaction(func(tx *dao.Query) error {
-		job.RanAt = sql.NullTime{Time: time.Now(), Valid: true}
-
-		if jobErr != nil {
-			h.logger.Errorw("job failed", "error", jobErr)
-
-			if job.Retries < job.MaxRetries {
-				job.Status = model.QueueJobStatusRetry
-				job.RunAfter = queue.CalculateBackoff(job.Retries)
-			} else {
-				job.Status = model.QueueJobStatusFailed
-			}
-
-			job.Error = model.NewNullString(jobErr.Error())
-		} else {
-			job.Status = model.QueueJobStatusProcessed
-			processed = true
-		}
-
-		_, updateErr := tx.QueueJob.WithContext(ctx).Updates(job)
-
-		return updateErr
-	})
+	// Stage 3 — finalize: persist the outcome in another short transaction,
+	// guarded by the lease token so a superseded worker cannot overwrite a newer
+	// claim's result.
+	if jobErr != nil {
+		h.logger.Errorw("job failed", "error", jobErr)
+	}
+	processed, err = finalizeJobOnQuery(ctx, h.query, job, jobErr, leaseID, time.Now())
 	if err != nil {
-		h.logger.Error("error handling job", "error", err)
+		if errors.Is(err, ErrJobLeaseLost) {
+			h.logger.Warnw("job lease lost; result was not persisted", "job_id", jobID)
+		} else {
+			h.logger.Error("error handling job", "error", err)
+		}
 	} else if processed {
 		h.logger.Debugw("job processed", "job_id", jobID)
 	}

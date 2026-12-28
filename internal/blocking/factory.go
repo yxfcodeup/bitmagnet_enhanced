@@ -33,7 +33,7 @@ func New(params Params) Result {
 		params.PgxPoolWait.Add(1)
 
 		return &manager{
-			pool:          pool,
+			store:         newPostgresBloomStore(pool),
 			buffer:        make(map[protocol.ID]struct{}, 1000),
 			maxBufferSize: 1000,
 			maxFlushWait:  time.Minute * 5,
