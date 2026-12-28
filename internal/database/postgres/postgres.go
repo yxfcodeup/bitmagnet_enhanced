@@ -33,7 +33,12 @@ func New(p Params) (Result, error) {
 	waitGroup := &sync.WaitGroup{}
 	lazyPool := lazy.New(func() (*pgxpool.Pool, error) {
 		ctx, cancel := context.WithCancel(context.Background())
-		pl, plErr := pgxpool.New(ctx, p.Config.CreateDSN())
+		pc, pcErr := p.Config.poolConfig()
+		if pcErr != nil {
+			cancel()
+			return nil, pcErr
+		}
+		pl, plErr := pgxpool.NewWithConfig(ctx, pc)
 
 		if plErr != nil {
 			cancel()

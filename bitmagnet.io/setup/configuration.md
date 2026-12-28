@@ -12,6 +12,7 @@ nav_order: 2
 
 - `postgres.host`, `postgres.name` `postgres.user` `postgres.password` (default: `localhost`, `bitmagnet`, `postgres`, _empty_): Set these values to configure connection to your Postgres database.
 - `postgres.dsn`: Alternatively a Postgres Data Source Name (DSN) can be specified. If specified, all other `postgres.*` options are ignored.
+- `postgres.max_conns` (default `16`), `postgres.min_conns` (default `2`), `postgres.max_conn_lifetime` (default `30m`), `postgres.max_conn_idle_time` (default `5m`), `postgres.health_check_period` (default `1m`): Connection pool sizing, settable via `POSTGRES_MAX_CONNS` etc. Constraint: running instances × `max_conns` must stay below the PostgreSQL connection budget (`max_connections`). The defaults are only a starting point; tune from measured pool wait times and database CPU instead of blindly raising them. `min_conns` must not exceed `max_conns`.
 - `tmdb.api_key`: This is quite an important one, please [see below](#obtaining-a-tmdb-api-key) for more details.
 - `tmdb.enabled` (default: `true`): Specify `false` to disable the TMDB API integration.
 - `dht_crawler.save_files_threshold` (default: `100`): Some torrents contain many thousands of files, which impacts performance and uses a lot of database disk space. This parameter sets a maximum limit for the number of files saved by the crawler with each torrent.
