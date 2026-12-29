@@ -29,8 +29,8 @@ func TestDefaultSecurity(t *testing.T) {
 
 type fakeOption struct{ key string }
 
-func (f fakeOption) Key() string                 { return f.key }
-func (fakeOption) Apply(*gin.Engine) error       { return nil }
+func (f fakeOption) Key() string           { return f.key }
+func (fakeOption) Apply(*gin.Engine) error { return nil }
 
 func allFakeOptions() []Option {
 	return []Option{
